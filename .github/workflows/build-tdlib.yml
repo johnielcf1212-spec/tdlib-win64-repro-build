@@ -122,8 +122,13 @@ jobs:
           $dependencyExit = $LASTEXITCODE
           if ($dependencyExit -ne 0) { throw "DEPENDENCY vcpkg install failed with exit $dependencyExit" }
           & $vcpkgExe list | Tee-Object -FilePath (Join-Path $env:BUILD_ROOT 'vcpkg-list.txt')
-          & $vcpkgExe depend-info "gperf:$env:VCPKG_TRIPLET" "openssl:$env:VCPKG_TRIPLET" "zlib:$env:VCPKG_TRIPLET" |
-            Tee-Object -FilePath (Join-Path $env:BUILD_ROOT 'vcpkg-depend-info.txt')
+          $dependInfo = @(& $vcpkgExe depend-info "gperf:$env:VCPKG_TRIPLET" "openssl:$env:VCPKG_TRIPLET" "zlib:$env:VCPKG_TRIPLET" 2>&1)
+          $dependInfoExit = $LASTEXITCODE
+          if ($dependInfoExit -ne 0) { throw "DEPENDENCY vcpkg depend-info failed with exit $dependInfoExit" }
+          if ($dependInfo.Count -eq 0) { throw 'DEPENDENCY vcpkg depend-info produced no evidence' }
+          $dependInfoPath = Join-Path $env:BUILD_ROOT 'vcpkg-depend-info.txt'
+          $dependInfo | Set-Content -Encoding utf8 $dependInfoPath
+          $dependInfo | Write-Output
           $gperfExe = Get-ChildItem (Join-Path $env:VCPKG_SOURCE "installed\$env:VCPKG_TRIPLET\tools") -Filter gperf.exe -Recurse -File |
             Select-Object -First 1
           if (-not $gperfExe) { throw 'DEPENDENCY gperf executable not found after vcpkg install' }
