@@ -1,0 +1,111 @@
+name: Windows runner preflight
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: Measure Windows x64 runner
+    runs-on: windows-2025
+    timeout-minutes: 10
+
+    steps:
+      - name: Measure runner resources and toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          function Write-Record {
+            param([hashtable]$Record)
+            $Record | ConvertTo-Json -Compress -Depth 5 | Write-Output
+          }
+
+          $os = Get-CimInstance Win32_OperatingSystem
+          $computer = Get-CimInstance Win32_ComputerSystem
+          Write-Record @{
+            kind = 'runner'
+            runner_os = $env:RUNNER_OS
+            runner_arch = $env:RUNNER_ARCH
+            image_os = $env:ImageOS
+            image_version = $env:ImageVersion
+            os_caption = $os.Caption
+            os_version = $os.Version
+            logical_processors = [int]$computer.NumberOfLogicalProcessors
+            physical_memory_mb = [math]::Round($computer.TotalPhysicalMemory / 1MB)
+            workspace_root = [IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE)
+            temp_root = [IO.Path]::GetPathRoot($env:RUNNER_TEMP)
+          }
+
+          $pagefiles = @(Get-CimInstance Win32_PageFileUsage | ForEach-Object {
+            @{
+              name = $_.Name
+              allocated_mb = [int]$_.AllocatedBaseSize
+              current_mb = [int]$_.CurrentUsage
+              peak_mb = [int]$_.PeakUsage
+            }
+          })
+          Write-Record @{ kind = 'pagefile'; entries = $pagefiles }
+
+          1..5 | ForEach-Object {
+            $sampleNumber = $_
+            $memory = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory
+            $disks = @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object {
+              @{
+                device = $_.DeviceID
+                size_mb = [math]::Round($_.Size / 1MB)
+                free_mb = [math]::Round($_.FreeSpace / 1MB)
+              }
+            })
+            Write-Record @{
+              kind = 'resource_sample'
+              sample = $sampleNumber
+              captured_utc = [DateTime]::UtcNow.ToString('o')
+              available_memory_mb = [int]$memory.AvailableMBytes
+              committed_mb = [math]::Round($memory.CommittedBytes / 1MB)
+              commit_limit_mb = [math]::Round($memory.CommitLimit / 1MB)
+              commit_headroom_mb = [math]::Round(($memory.CommitLimit - $memory.CommittedBytes) / 1MB)
+              disks = $disks
+            }
+            if ($sampleNumber -lt 5) { Start-Sleep -Seconds 10 }
+          }
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsPath = if (Test-Path $vswhere) {
+            (& $vswhere -latest -products * -property installationPath | Select-Object -First 1)
+          } else { $null }
+          $clPath = if ($vsPath) {
+            Get-ChildItem (Join-Path $vsPath 'VC\Tools\MSVC') -Filter cl.exe -Recurse -ErrorAction SilentlyContinue |
+              Where-Object FullName -Match 'Hostx64\\x64\\cl.exe$' |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1 -ExpandProperty FullName
+          } else { $null }
+          $sdkVersions = if (Test-Path 'C:\Program Files (x86)\Windows Kits\10\Include') {
+            @(Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\Include' -Directory |
+              Select-Object -ExpandProperty Name |
+              Sort-Object -Descending)
+          } else { @() }
+          $php = Get-Command php -ErrorAction SilentlyContinue
+          $gperf = Get-Command gperf -ErrorAction SilentlyContinue
+          $vcpkg = Get-Command vcpkg -ErrorAction SilentlyContinue
+          $knownVcpkg = if ($env:VCPKG_INSTALLATION_ROOT) {
+            Join-Path $env:VCPKG_INSTALLATION_ROOT 'vcpkg.exe'
+          } else { $null }
+
+          Write-Record @{
+            kind = 'toolchain'
+            powershell = $PSVersionTable.PSVersion.ToString()
+            git = (& git --version)
+            cmake = ((& cmake --version | Select-Object -First 1) -replace '^cmake version ', '')
+            python = ((& python --version 2>&1) -replace '^Python ', '')
+            visual_studio_path = $vsPath
+            msvc_x64_path = $clPath
+            windows_sdk_versions = $sdkVersions
+            php_path = if ($php) { $php.Source } else { $null }
+            gperf_path = if ($gperf) { $gperf.Source } else { $null }
+            vcpkg_path = if ($vcpkg) { $vcpkg.Source } elseif ($knownVcpkg -and (Test-Path $knownVcpkg)) { $knownVcpkg } else { $null }
+          }
+
+          Write-Output 'CI1A_PREFLIGHT_COMPLETE'
