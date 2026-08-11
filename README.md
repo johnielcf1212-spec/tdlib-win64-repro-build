@@ -1,6 +1,6 @@
 # Reproducible Windows x64 TDLib JSON Build
 
-This public repository qualifies a standard GitHub-hosted Windows x64 runner for a future reproducible build of TDLib's JSON interface.
+This public repository qualifies and uses a standard GitHub-hosted Windows x64 runner for a reproducible build of TDLib's JSON interface.
 
 ## Frozen inputs
 
@@ -9,8 +9,9 @@ This public repository qualifies a standard GitHub-hosted Windows x64 runner for
 - vcpkg source: https://github.com/microsoft/vcpkg
 - vcpkg commit: `bc3512a509f9d29b37346a7e7e929f9a26e66c7e`
 
-## Current scope
+## Workflows
 
-The current workflow performs resource and toolchain measurements only on the explicit `windows-2025` runner image. It does not acquire either frozen source, install dependencies, compile, link, or produce a DLL.
+- `runner-preflight.yml` preserves the completed resource/toolchain qualification workflow.
+- `build-tdlib.yml` acquires only the frozen official inputs, builds the shared Windows x64 Release `tdjson` target with conservative concurrency, verifies the runtime set, generates manifests and SHA-256 sums, creates GitHub provenance attestations, and uploads the verification bundle.
 
 The repository contains public build-recipe material only. Runtime data and private application data are outside its boundary.

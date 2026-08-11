@@ -1,0 +1,447 @@
+name: Build TDLib Windows x64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+env:
+  TDLIB_REPOSITORY: https://github.com/tdlib/td.git
+  TDLIB_COMMIT: 022d60202e446ad1287b9fb68e687c8a0760788b
+  VCPKG_REPOSITORY: https://github.com/microsoft/vcpkg.git
+  VCPKG_COMMIT: bc3512a509f9d29b37346a7e7e929f9a26e66c7e
+  VCPKG_TRIPLET: x64-windows
+  BUILD_ROOT: D:\tdlib-ci-${{ github.run_id }}
+  TDLIB_SOURCE: D:\tdlib-ci-${{ github.run_id }}\td
+  VCPKG_SOURCE: D:\tdlib-ci-${{ github.run_id }}\vcpkg
+  BUILD_DIRECTORY: D:\tdlib-ci-${{ github.run_id }}\build
+  ARTIFACT_DIRECTORY: D:\tdlib-ci-${{ github.run_id }}\artifact
+
+jobs:
+  build:
+    name: Build and attest TDLib JSON x64
+    runs-on: windows-2025
+    timeout-minutes: 360
+
+    steps:
+      - name: Revalidate qualified runner resources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path $env:BUILD_ROOT -Force | Out-Null
+
+          $os = Get-CimInstance Win32_OperatingSystem
+          $computer = Get-CimInstance Win32_ComputerSystem
+          $memory = Get-CimInstance Win32_PerfFormattedData_PerfOS_Memory
+          $workspaceDrive = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='D:'"
+          $snapshot = [ordered]@{
+            captured_utc = [DateTime]::UtcNow.ToString('o')
+            runner_os = $env:RUNNER_OS
+            runner_arch = $env:RUNNER_ARCH
+            image_os = $env:ImageOS
+            image_version = $env:ImageVersion
+            os_caption = $os.Caption
+            os_version = $os.Version
+            logical_processors = [int]$computer.NumberOfLogicalProcessors
+            physical_memory_mb = [math]::Round($computer.TotalPhysicalMemory / 1MB)
+            available_memory_mb = [int]$memory.AvailableMBytes
+            committed_mb = [math]::Round($memory.CommittedBytes / 1MB)
+            commit_limit_mb = [math]::Round($memory.CommitLimit / 1MB)
+            commit_headroom_mb = [math]::Round(($memory.CommitLimit - $memory.CommittedBytes) / 1MB)
+            workspace_root = [IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE)
+            temp_root = [IO.Path]::GetPathRoot($env:RUNNER_TEMP)
+            d_size_mb = [math]::Round($workspaceDrive.Size / 1MB)
+            d_free_mb = [math]::Round($workspaceDrive.FreeSpace / 1MB)
+          }
+          $snapshot | ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $env:BUILD_ROOT 'runner-snapshot.json')
+          $snapshot | ConvertTo-Json -Compress -Depth 4 | Write-Output
+
+          $failures = @()
+          if ($snapshot.runner_os -ne 'Windows' -or $snapshot.runner_arch -ne 'X64') { $failures += 'runner identity differs from qualified Windows X64 class' }
+          if ($snapshot.logical_processors -lt 4) { $failures += 'logical processor count is below qualified class' }
+          if ($snapshot.physical_memory_mb -lt 15000) { $failures += 'physical memory is materially below qualified class' }
+          if ($snapshot.available_memory_mb -lt 10000) { $failures += 'available memory is unexpectedly constrained' }
+          if ($snapshot.commit_headroom_mb -lt 12000) { $failures += 'commit headroom is unexpectedly constrained' }
+          if ($snapshot.d_free_mb -lt 120000) { $failures += 'D: workspace is unexpectedly constrained' }
+          if ($snapshot.workspace_root -ne 'D:\' -or $snapshot.temp_root -ne 'D:\') { $failures += 'workspace/temp roots differ from qualified class' }
+          if ($failures.Count -gt 0) { throw ('RESOURCE PREFLIGHT STOP: ' + ($failures -join '; ')) }
+
+      - name: Acquire and prove frozen official TDLib source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path $env:TDLIB_SOURCE -Force | Out-Null
+          git -C $env:TDLIB_SOURCE init
+          git -C $env:TDLIB_SOURCE config core.autocrlf false
+          git -C $env:TDLIB_SOURCE remote add origin $env:TDLIB_REPOSITORY
+          git -C $env:TDLIB_SOURCE fetch --depth 1 origin $env:TDLIB_COMMIT
+          git -C $env:TDLIB_SOURCE checkout --detach FETCH_HEAD
+          $remote = git -C $env:TDLIB_SOURCE remote get-url origin
+          $head = git -C $env:TDLIB_SOURCE rev-parse HEAD
+          $status = @(git -C $env:TDLIB_SOURCE status --porcelain)
+          if ($remote -ne $env:TDLIB_REPOSITORY) { throw "SOURCE remote mismatch: $remote" }
+          if ($head -ne $env:TDLIB_COMMIT) { throw "SOURCE commit mismatch: $head" }
+          if ($status.Count -ne 0) { throw "SOURCE tree is not clean: $($status -join '; ')" }
+          [ordered]@{ repository = $remote; head = $head; clean = $true } | ConvertTo-Json -Compress | Write-Output
+
+      - name: Acquire, prove, and bootstrap frozen official vcpkg
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path $env:VCPKG_SOURCE -Force | Out-Null
+          git -C $env:VCPKG_SOURCE init
+          git -C $env:VCPKG_SOURCE config core.autocrlf false
+          git -C $env:VCPKG_SOURCE remote add origin $env:VCPKG_REPOSITORY
+          git -C $env:VCPKG_SOURCE fetch --depth 1 origin $env:VCPKG_COMMIT
+          git -C $env:VCPKG_SOURCE checkout --detach FETCH_HEAD
+          $remote = git -C $env:VCPKG_SOURCE remote get-url origin
+          $head = git -C $env:VCPKG_SOURCE rev-parse HEAD
+          $status = @(git -C $env:VCPKG_SOURCE status --porcelain)
+          if ($remote -ne $env:VCPKG_REPOSITORY) { throw "DEPENDENCY remote mismatch: $remote" }
+          if ($head -ne $env:VCPKG_COMMIT) { throw "DEPENDENCY commit mismatch: $head" }
+          if ($status.Count -ne 0) { throw "DEPENDENCY tree is not clean before bootstrap: $($status -join '; ')" }
+          & (Join-Path $env:VCPKG_SOURCE 'bootstrap-vcpkg.bat') -disableMetrics
+          $bootstrapExit = $LASTEXITCODE
+          if ($bootstrapExit -ne 0) { throw "DEPENDENCY vcpkg bootstrap failed with exit $bootstrapExit" }
+          $vcpkgExe = Join-Path $env:VCPKG_SOURCE 'vcpkg.exe'
+          if (-not (Test-Path -LiteralPath $vcpkgExe)) { throw 'DEPENDENCY vcpkg.exe was not produced' }
+          $vcpkgHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $vcpkgExe).Hash.ToLowerInvariant()
+          [ordered]@{ repository = $remote; head = $head; bootstrap_exit = $bootstrapExit; executable = $vcpkgExe; sha256 = $vcpkgHash } |
+            ConvertTo-Json -Depth 4 | Set-Content -Encoding utf8 (Join-Path $env:BUILD_ROOT 'vcpkg-bootstrap.json')
+          Get-Content -Raw (Join-Path $env:BUILD_ROOT 'vcpkg-bootstrap.json') | Write-Output
+
+      - name: Build frozen dependency set
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vcpkgExe = Join-Path $env:VCPKG_SOURCE 'vcpkg.exe'
+          & $vcpkgExe install "gperf:$env:VCPKG_TRIPLET" "openssl:$env:VCPKG_TRIPLET" "zlib:$env:VCPKG_TRIPLET" --clean-after-build
+          $dependencyExit = $LASTEXITCODE
+          if ($dependencyExit -ne 0) { throw "DEPENDENCY vcpkg install failed with exit $dependencyExit" }
+          & $vcpkgExe list | Tee-Object -FilePath (Join-Path $env:BUILD_ROOT 'vcpkg-list.txt')
+          & $vcpkgExe depend-info "gperf:$env:VCPKG_TRIPLET" "openssl:$env:VCPKG_TRIPLET" "zlib:$env:VCPKG_TRIPLET" |
+            Tee-Object -FilePath (Join-Path $env:BUILD_ROOT 'vcpkg-depend-info.txt')
+          $gperfExe = Get-ChildItem (Join-Path $env:VCPKG_SOURCE "installed\$env:VCPKG_TRIPLET\tools") -Filter gperf.exe -Recurse -File |
+            Select-Object -First 1
+          if (-not $gperfExe) { throw 'DEPENDENCY gperf executable not found after vcpkg install' }
+          $gperfExe.Directory.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "DEPENDENCY_EXIT=$dependencyExit" | Set-Content -Encoding ascii (Join-Path $env:BUILD_ROOT 'dependency-exit.txt')
+
+      - name: Apply approved official low-memory source split
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location $env:TDLIB_SOURCE
+          try {
+            php SplitSource.php
+            if ($LASTEXITCODE -ne 0) { throw "CONFIG SplitSource.php failed with exit $LASTEXITCODE" }
+            git status --short | Tee-Object -FilePath (Join-Path $env:BUILD_ROOT 'split-source-status.txt')
+            'applied' | Set-Content -Encoding ascii (Join-Path $env:BUILD_ROOT 'split-applied.flag')
+          } finally {
+            Pop-Location
+          }
+
+      - name: Configure Windows x64 Release shared tdjson
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $toolchain = Join-Path $env:VCPKG_SOURCE 'scripts\buildsystems\vcpkg.cmake'
+          $configureArgs = @(
+            '-S', $env:TDLIB_SOURCE,
+            '-B', $env:BUILD_DIRECTORY,
+            '-G', 'Visual Studio 18 2026',
+            '-A', 'x64',
+            '-DCMAKE_BUILD_TYPE=Release',
+            "-DCMAKE_TOOLCHAIN_FILE=$toolchain",
+            "-DVCPKG_TARGET_TRIPLET=$env:VCPKG_TRIPLET",
+            '-DTD_ENABLE_MULTI_PROCESSOR_COMPILATION=OFF'
+          )
+          & cmake @configureArgs 2>&1 | Tee-Object -FilePath (Join-Path $env:BUILD_ROOT 'configure.log')
+          $configureExit = $LASTEXITCODE
+          "CONFIGURE_EXIT=$configureExit" | Set-Content -Encoding ascii (Join-Path $env:BUILD_ROOT 'configure-exit.txt')
+          if ($configureExit -ne 0) { throw "CONFIG CMake configure failed with exit $configureExit" }
+
+      - name: Build shared tdjson with conservative concurrency
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & cmake --build $env:BUILD_DIRECTORY --config Release --target tdjson --parallel 1 2>&1 |
+            Tee-Object -FilePath (Join-Path $env:BUILD_ROOT 'build.log')
+          $buildExit = $LASTEXITCODE
+          "BUILD_EXIT=$buildExit" | Set-Content -Encoding ascii (Join-Path $env:BUILD_ROOT 'build-exit.txt')
+          if ($buildExit -ne 0) { throw "TOOLCHAIN tdjson build failed with exit $buildExit" }
+
+      - name: Undo official source split and re-prove frozen source
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $flag = Join-Path $env:BUILD_ROOT 'split-applied.flag'
+          if (-not (Test-Path -LiteralPath $flag)) {
+            Write-Output 'SplitSource was not applied; no undo required.'
+            exit 0
+          }
+          Push-Location $env:TDLIB_SOURCE
+          try {
+            php SplitSource.php --undo
+            if ($LASTEXITCODE -ne 0) { throw "SOURCE SplitSource undo failed with exit $LASTEXITCODE" }
+            $head = git rev-parse HEAD
+            $status = @(git status --porcelain)
+            if ($head -ne $env:TDLIB_COMMIT) { throw "SOURCE commit changed after undo: $head" }
+            if ($status.Count -ne 0) { throw "SOURCE tree not clean after undo: $($status -join '; ')" }
+            [ordered]@{ head = $head; clean_after_undo = $true } | ConvertTo-Json -Compress | Write-Output
+          } finally {
+            Pop-Location
+          }
+
+      - name: Discover, verify, and package runtime set
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $runtimeDir = Join-Path $env:ARTIFACT_DIRECTORY 'runtime'
+          New-Item -ItemType Directory -Path $runtimeDir -Force | Out-Null
+
+          $tdjsonCandidates = @(Get-ChildItem $env:BUILD_DIRECTORY -Filter tdjson.dll -Recurse -File)
+          if ($tdjsonCandidates.Count -ne 1) { throw "BINARY expected one tdjson.dll, found $($tdjsonCandidates.Count)" }
+          $tdjson = $tdjsonCandidates[0]
+          $tdjsonDest = Join-Path $runtimeDir 'tdjson.dll'
+          Copy-Item -LiteralPath $tdjson.FullName -Destination $tdjsonDest
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vsPath = & $vswhere -latest -products * -property installationPath | Select-Object -First 1
+          $dumpbin = Get-ChildItem (Join-Path $vsPath 'VC\Tools\MSVC') -Filter dumpbin.exe -Recurse -File |
+            Where-Object FullName -Match 'Hostx64\\x64\\dumpbin.exe$' |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $dumpbin) { throw 'TOOLCHAIN dumpbin.exe not found' }
+
+          function Get-Dependencies([string]$Path) {
+            $lines = & $dumpbin.FullName /dependents $Path
+            if ($LASTEXITCODE -ne 0) { throw "BINARY dumpbin /dependents failed for $Path" }
+            @($lines | ForEach-Object {
+              if ($_ -match '^\s+([A-Za-z0-9_.-]+\.dll)\s*$') { $Matches[1] }
+            } | Sort-Object -Unique)
+          }
+
+          function Get-PeMachine([string]$Path) {
+            $stream = [IO.File]::OpenRead($Path)
+            try {
+              $reader = [IO.BinaryReader]::new($stream)
+              if ($reader.ReadUInt16() -ne 0x5A4D) { throw "BINARY invalid DOS header: $Path" }
+              $stream.Position = 0x3c
+              $peOffset = $reader.ReadUInt32()
+              $stream.Position = $peOffset
+              if ($reader.ReadUInt32() -ne 0x00004550) { throw "BINARY invalid PE signature: $Path" }
+              $reader.ReadUInt16()
+            } finally {
+              $stream.Dispose()
+            }
+          }
+
+          $systemNames = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          @('ADVAPI32.dll','BCRYPT.dll','CRYPT32.dll','DNSAPI.dll','IPHLPAPI.dll','KERNEL32.dll','NORMALIZ.dll','NTDLL.dll','OLE32.dll','OLEAUT32.dll','RPCRT4.dll','SHELL32.dll','USER32.dll','USERENV.dll','WS2_32.dll','WTSAPI32.dll','ucrtbase.dll') |
+            ForEach-Object { [void]$systemNames.Add($_) }
+          $vcpkgBin = Join-Path $env:VCPKG_SOURCE "installed\$env:VCPKG_TRIPLET\bin"
+          $redistRoot = Join-Path $vsPath 'VC\Redist\MSVC'
+          $queue = [Collections.Generic.Queue[IO.FileInfo]]::new()
+          $queue.Enqueue((Get-Item -LiteralPath $tdjsonDest))
+          $processed = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          $origins = @{'tdjson.dll' = "tdlib/td@$env:TDLIB_COMMIT"}
+          $externalSystem = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+
+          while ($queue.Count -gt 0) {
+            $current = $queue.Dequeue()
+            if (-not $processed.Add($current.Name)) { continue }
+            foreach ($dependency in (Get-Dependencies $current.FullName)) {
+              if (Test-Path -LiteralPath (Join-Path $runtimeDir $dependency)) { continue }
+              $vcpkgCandidate = Join-Path $vcpkgBin $dependency
+              if (Test-Path -LiteralPath $vcpkgCandidate) {
+                $destination = Join-Path $runtimeDir $dependency
+                Copy-Item -LiteralPath $vcpkgCandidate -Destination $destination
+                $origins[$dependency] = "microsoft/vcpkg@$env:VCPKG_COMMIT/$env:VCPKG_TRIPLET"
+                $queue.Enqueue((Get-Item -LiteralPath $destination))
+                continue
+              }
+              $redistCandidate = Get-ChildItem $redistRoot -Filter $dependency -Recurse -File -ErrorAction SilentlyContinue |
+                Where-Object FullName -Match '\\x64\\' | Sort-Object FullName -Descending | Select-Object -First 1
+              if ($redistCandidate) {
+                $destination = Join-Path $runtimeDir $dependency
+                Copy-Item -LiteralPath $redistCandidate.FullName -Destination $destination
+                $origins[$dependency] = 'Microsoft Visual C++ x64 redistributable from qualified runner image'
+                $queue.Enqueue((Get-Item -LiteralPath $destination))
+                continue
+              }
+              $systemCandidate = Join-Path $env:WINDIR "System32\$dependency"
+              if ($systemNames.Contains($dependency) -or (Test-Path -LiteralPath $systemCandidate) -or $dependency -like 'api-ms-win-*' -or $dependency -like 'ext-ms-win-*') {
+                [void]$externalSystem.Add($dependency)
+                continue
+              }
+              throw "BINARY unresolved non-system runtime dependency $dependency required by $($current.Name)"
+            }
+          }
+
+          $peLines = @()
+          foreach ($dll in (Get-ChildItem $runtimeDir -Filter *.dll -File | Sort-Object Name)) {
+            $machine = Get-PeMachine $dll.FullName
+            $line = "$($dll.Name)`tmachine=0x$($machine.ToString('x4'))`tx64=$($machine -eq 0x8664)"
+            $peLines += $line
+            if ($machine -ne 0x8664) { throw "BINARY non-x64 runtime file: $line" }
+          }
+          $peLines | Set-Content -Encoding utf8 (Join-Path $env:ARTIFACT_DIRECTORY 'pe-verification.txt')
+
+          $exports = & $dumpbin.FullName /exports $tdjsonDest
+          if ($LASTEXITCODE -ne 0) { throw 'BINARY dumpbin /exports failed' }
+          $requiredExports = @('td_create_client_id','td_send','td_receive','td_execute')
+          $exportLines = @()
+          foreach ($name in $requiredExports) {
+            $present = [bool]($exports -match "\b$([regex]::Escape($name))\b")
+            $exportLines += "$name`t$present"
+            if (-not $present) { throw "BINARY required export absent: $name" }
+          }
+          $exportLines | Set-Content -Encoding utf8 (Join-Path $env:ARTIFACT_DIRECTORY 'export-verification.txt')
+
+          $oldPath = $env:PATH
+          $env:PATH = "$runtimeDir;$oldPath"
+          $handle = [Runtime.InteropServices.NativeLibrary]::Load($tdjsonDest)
+          try {
+            foreach ($name in $requiredExports) {
+              $address = [IntPtr]::Zero
+              if (-not [Runtime.InteropServices.NativeLibrary]::TryGetExport($handle, $name, [ref]$address)) {
+                throw "BINARY offline load export lookup failed: $name"
+              }
+            }
+          } finally {
+            [Runtime.InteropServices.NativeLibrary]::Free($handle)
+            $env:PATH = $oldPath
+          }
+          'OFFLINE_DLL_LOAD_AND_REQUIRED_EXPORT_LOOKUP=PASS' | Set-Content -Encoding ascii (Join-Path $env:ARTIFACT_DIRECTORY 'offline-load-smoke.txt')
+
+          $dependencyLines = @('Packaged runtime files:')
+          foreach ($dll in (Get-ChildItem $runtimeDir -Filter *.dll -File | Sort-Object Name)) {
+            $dependencyLines += "$($dll.Name)`t$($origins[$dll.Name])"
+          }
+          $dependencyLines += 'External normal Windows system dependencies:'
+          $dependencyLines += @($externalSystem | Sort-Object)
+          $dependencyLines | Set-Content -Encoding utf8 (Join-Path $env:ARTIFACT_DIRECTORY 'dependency-verification.txt')
+
+          Copy-Item (Join-Path $env:BUILD_ROOT 'runner-snapshot.json') $env:ARTIFACT_DIRECTORY
+          Copy-Item (Join-Path $env:BUILD_ROOT 'vcpkg-bootstrap.json') $env:ARTIFACT_DIRECTORY
+          Copy-Item (Join-Path $env:BUILD_ROOT 'vcpkg-list.txt') $env:ARTIFACT_DIRECTORY
+          Copy-Item (Join-Path $env:BUILD_ROOT 'vcpkg-depend-info.txt') $env:ARTIFACT_DIRECTORY
+
+          $runnerSnapshot = Get-Content -Raw (Join-Path $env:BUILD_ROOT 'runner-snapshot.json') | ConvertFrom-Json
+          $runtimeInventory = @(Get-ChildItem $runtimeDir -Filter *.dll -File | Sort-Object Name | ForEach-Object {
+            [ordered]@{
+              filename = $_.Name
+              size_bytes = $_.Length
+              sha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+              pe_machine = '0x8664'
+              origin = $origins[$_.Name]
+            }
+          })
+          $warningLines = @(Select-String -Path (Join-Path $env:BUILD_ROOT 'build.log') -Pattern '\bwarning\b' -CaseSensitive:$false | ForEach-Object Line)
+          $warningLines | Set-Content -Encoding utf8 (Join-Path $env:ARTIFACT_DIRECTORY 'build-warnings.txt')
+          $manifest = [ordered]@{
+            schema = 'tdlib-win64-repro-build/v1'
+            repository = $env:GITHUB_REPOSITORY
+            workflow = $env:GITHUB_WORKFLOW
+            workflow_commit = $env:GITHUB_SHA
+            workflow_run_id = $env:GITHUB_RUN_ID
+            workflow_run_attempt = $env:GITHUB_RUN_ATTEMPT
+            actor = $env:GITHUB_ACTOR
+            event = $env:GITHUB_EVENT_NAME
+            ref = $env:GITHUB_REF
+            runner = $runnerSnapshot
+            tdlib = [ordered]@{ repository = $env:TDLIB_REPOSITORY; commit = $env:TDLIB_COMMIT; clean_after_split_undo = $true }
+            vcpkg = [ordered]@{ repository = $env:VCPKG_REPOSITORY; commit = $env:VCPKG_COMMIT; triplet = $env:VCPKG_TRIPLET }
+            dependencies = @(Get-Content (Join-Path $env:BUILD_ROOT 'vcpkg-list.txt'))
+            toolchain = [ordered]@{
+              visual_studio = $vsPath
+              msvc_x64 = $dumpbin.Directory.Parent.FullName
+              windows_sdk = '10.0.26100.0'
+              cmake = ((& cmake --version | Select-Object -First 1) -replace '^cmake version ', '')
+            }
+            configuration = [ordered]@{
+              architecture = 'x64'
+              configuration = 'Release'
+              generator = 'Visual Studio 18 2026'
+              target = 'tdjson'
+              td_enable_multi_processor_compilation = 'OFF'
+              build_parallelism = 1
+              lto = 'not enabled'
+              split_source = 'applied then undone'
+              configure_command = 'cmake -S <td> -B <build> -G "Visual Studio 18 2026" -A x64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows -DTD_ENABLE_MULTI_PROCESSOR_COMPILATION=OFF'
+              build_command = 'cmake --build <build> --config Release --target tdjson --parallel 1'
+            }
+            exit_codes = [ordered]@{ vcpkg_bootstrap = 0; dependency_install = 0; configure = 0; build = 0 }
+            build_timestamps = [ordered]@{ manifest_utc = [DateTime]::UtcNow.ToString('o') }
+            build_warning_count = $warningLines.Count
+            runtime_artifacts = $runtimeInventory
+            pe_verification = 'PASS_ALL_X64'
+            export_verification = $requiredExports
+            offline_load_smoke = 'PASS_NO_TELEGRAM_INITIALIZATION'
+          }
+          $manifest | ConvertTo-Json -Depth 10 | Set-Content -Encoding utf8 (Join-Path $env:ARTIFACT_DIRECTORY 'build-manifest.json')
+
+          $manifestMd = @"
+          # TDLib Windows x64 reproducible build manifest
+
+          - Workflow run: $env:GITHUB_RUN_ID attempt $env:GITHUB_RUN_ATTEMPT
+          - Workflow commit: $env:GITHUB_SHA
+          - TDLib: $env:TDLIB_REPOSITORY @ $env:TDLIB_COMMIT
+          - vcpkg: $env:VCPKG_REPOSITORY @ $env:VCPKG_COMMIT
+          - Target: Windows x64 Release shared tdjson
+          - Generator: Visual Studio 18 2026
+          - Concurrency: TD_ENABLE_MULTI_PROCESSOR_COMPILATION=OFF; build parallelism 1
+          - Source split: official SplitSource.php applied, undone, frozen tree clean
+          - Runtime files: $($runtimeInventory.filename -join ', ')
+          - PE verification: PASS_ALL_X64
+          - Required JSON C exports: $($requiredExports -join ', ')
+          - Offline load/export smoke: PASS; no Telegram initialization
+          - Build warning lines: $($warningLines.Count)
+          "@
+          $manifestMd | Set-Content -Encoding utf8 (Join-Path $env:ARTIFACT_DIRECTORY 'build-manifest.md')
+
+          $hashTargets = @(
+            Get-ChildItem $runtimeDir -Filter *.dll -File
+            Get-ChildItem $env:ARTIFACT_DIRECTORY -File | Where-Object Name -ne 'SHA256SUMS.txt'
+          ) | Sort-Object FullName
+          $sumLines = foreach ($file in $hashTargets) {
+            $relative = [IO.Path]::GetRelativePath($env:ARTIFACT_DIRECTORY, $file.FullName).Replace('\','/')
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+            "$hash *$relative"
+          }
+          $sumLines | Set-Content -Encoding ascii (Join-Path $env:ARTIFACT_DIRECTORY 'SHA256SUMS.txt')
+          Get-Content (Join-Path $env:ARTIFACT_DIRECTORY 'SHA256SUMS.txt') | Write-Output
+
+      - name: Attest runtime and verification subjects
+        id: attest
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-checksums: D:\tdlib-ci-${{ github.run_id }}\artifact\SHA256SUMS.txt
+          show-summary: true
+
+      - name: Upload verified runtime bundle
+        id: upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: tdlib-win64-x64-022d6020-run-${{ github.run_id }}
+          path: D:\tdlib-ci-${{ github.run_id }}\artifact\**
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+          overwrite: false
+          include-hidden-files: false
+
+      - name: Record attestation and artifact identity
+        shell: pwsh
+        run: |
+          [ordered]@{
+            attestation_id = '${{ steps.attest.outputs.attestation-id }}'
+            attestation_url = '${{ steps.attest.outputs.attestation-url }}'
+            artifact_id = '${{ steps.upload.outputs.artifact-id }}'
+            artifact_url = '${{ steps.upload.outputs.artifact-url }}'
+            artifact_digest = '${{ steps.upload.outputs.artifact-digest }}'
+          } | ConvertTo-Json -Compress | Write-Output
